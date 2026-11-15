@@ -121,7 +121,7 @@ export async function recognizePage(image, langs = 'deu', { dpi = 300 } = {}) {
   langs = langs || 'deu';
   if (serverCan(langs) && image instanceof Blob) {
     try {
-      const res = await fetch(`/api/ocr?lang=${encodeURIComponent(langs)}&dpi=${Math.round(dpi)}`, {
+      const res = await fetch(`api/ocr?lang=${encodeURIComponent(langs)}&dpi=${Math.round(dpi)}`, {
         method: 'POST',
         headers: { 'Content-Type': image.type || 'image/jpeg' },
         body: image,

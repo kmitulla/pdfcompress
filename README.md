@@ -59,6 +59,19 @@ docker compose up -d      # docker-compose.yml aus diesem Repository
 | `DATA_DIR` | Profilspeicher (Einstellungen, Unterschriften, Server-Einstellungen, Scan-Aufträge **und alle Dokumente**) |
 | `PORT` | Server-Port (Standard `8823`) |
 
+### Einbetten (z. B. in „Digioffice“)
+
+PDF Presser lässt sich in eine andere Oberfläche einbetten, ohne dass er dafür
+anders betrieben wird: die umgebende Oberfläche leitet einen Unterpfad (z. B.
+`/scan/`) per Reverse-Proxy an diesen Container weiter und zeigt
+`/scan/?embed=1` in einem iframe. Eingebettet blendet die App ihre eigene
+Seitenleiste und Tab-Leiste aus, übernimmt auf Wunsch Akzentfarbe und
+Hell/Dunkel (`&accent=0a84ff&scheme=auto|light|dark`) und meldet ihren Stand
+per `postMessage` (Anzahl Dokumente, Scanner, „an Paperless gesendet“). Details
+zum Nachrichtenformat stehen in [`js/embed.js`](js/embed.js). Alle API-Aufrufe
+sind relativ, die App läuft daher unter jedem Pfad. Ohne `?embed` ändert sich
+nichts.
+
 ### Updates
 
 Jeder Push auf `main` baut automatisch ein neues Image (`.github/workflows/docker.yml`)

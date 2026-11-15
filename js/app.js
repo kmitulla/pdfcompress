@@ -269,15 +269,15 @@ function metaFor(d) {
 
 async function pushDoc(d) {
   if (d.srvRev !== d.rev) {
-    await sendBytes(`/api/docs/${d.id}/original`, d.bytes);
+    await sendBytes(`api/docs/${d.id}/original`, d.bytes);
     d.srvRev = d.rev;
   }
   if (d.result && d.srvResultSig !== d.resultSig) {
-    await sendBytes(`/api/docs/${d.id}/result`, d.result);
+    await sendBytes(`api/docs/${d.id}/result`, d.result);
     d.srvResultSig = d.resultSig;
   }
   if (!d.result) d.srvResultSig = null;
-  await api(`/api/docs/${d.id}`, { method: 'PUT', body: metaFor(d) });
+  await api(`api/docs/${d.id}`, { method: 'PUT', body: metaFor(d) });
   d.synced = true;
   d.dirty = false;
   await storeLocal(d);
@@ -292,7 +292,7 @@ function pushDocs() {
       do {
         sync.again = false;
         for (const id of [...pendingDeletes]) {
-          await api(`/api/docs/${id}`, { method: 'DELETE' });
+          await api(`api/docs/${id}`, { method: 'DELETE' });
           pendingDeletes.delete(id);
           await storeIndex();
         }
@@ -344,7 +344,7 @@ async function pullDocs() {
   sync.pulling = (async () => {
     try {
       if (sync.pushing) await sync.pushing;
-      const { docs: remote } = await api('/api/docs');
+      const { docs: remote } = await api('api/docs');
       const remoteIds = new Set(remote.map((r) => r.id));
       let changed = false;
       for (const r of remote) {
@@ -355,9 +355,9 @@ async function pullDocs() {
         let bytes;
         let result;
         try {
-          bytes = !d || d.rev !== r.rev || d.bytes.length !== r.bytesLen ? await fetchBytes(`/api/docs/${r.id}/original`) : d.bytes;
+          bytes = !d || d.rev !== r.rev || d.bytes.length !== r.bytesLen ? await fetchBytes(`api/docs/${r.id}/original`) : d.bytes;
           result = r.hasResult
-            ? (d && d.result && d.resultSig === r.resultSig ? d.result : await fetchBytes(`/api/docs/${r.id}/result`))
+            ? (d && d.result && d.resultSig === r.resultSig ? d.result : await fetchBytes(`api/docs/${r.id}/result`))
             : null;
         } catch (e) {
           if (e.status) continue;   // dieses eine Dokument fehlt gerade – die anderen trotzdem holen
@@ -653,7 +653,7 @@ async function sendToPaperless(doc, { quiet = false, meta = null } = {}) {
     if (meta?.correspondent) q.set('correspondent', meta.correspondent);
     if (meta?.documentType) q.set('document_type', meta.documentType);
     if (meta?.tags?.length) q.set('tags', meta.tags.join(','));
-    const res = await fetch(`/api/save?${q}`, {
+    const res = await fetch(`api/save?${q}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/pdf' },
       body: bytes,
@@ -662,6 +662,8 @@ async function sendToPaperless(doc, { quiet = false, meta = null } = {}) {
     if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
     doc.sent = true;
     doc.delivered = true;
+    // Für eine einbettende Oberfläche (z. B. „Digioffice“): Paperless-Inbox auffrischen
+    window.dispatchEvent(new CustomEvent('pdfpresser:sent', { detail: { name: outName(doc), title: meta?.title || doc.name, via: backend.paperless } }));
     const msg = data.warning ? `An Paperless übergeben (${data.warning})` : `„${doc.name}“ ist bei Paperless`;
     if (t) t.update(msg, data.warning ? 'info' : 'ok', 4000);
     else toast(msg, data.warning ? 'info' : 'ok', 3500);
@@ -733,7 +735,7 @@ async function openSendSheet(doc) {
   openSheet('#sendSheet');
   setSendState('busy', 'lädt …');
   // Listen und Vorschläge parallel holen
-  const metaP = api('/api/paperless/meta').then((m) => { send.meta = m; return m; });
+  const metaP = api('api/paperless/meta').then((m) => { send.meta = m; return m; });
   const textP = docText(doc);
   try {
     const m = await metaP;
@@ -2051,7 +2053,7 @@ async function toGrayJpeg(blob) {
 
 /** Seite eines Auftrags als Datei holen (mit Auflösung für den A4-Ausschnitt). */
 async function fetchJobPage(jobId, page) {
-  const res = await fetch(`/api/scan-jobs/${jobId}/pages/${page.n}`, { cache: 'no-store' });
+  const res = await fetch(`api/scan-jobs/${jobId}/pages/${page.n}`, { cache: 'no-store' });
   if (!res.ok) throw new Error(`Seite ${page.n} nicht abrufbar (HTTP ${res.status})`);
   let blob = await res.blob();
   const dpi = parseInt(res.headers.get('X-Scan-Dpi'), 10) || page.dpi || 300;
@@ -2089,7 +2091,7 @@ async function followJob(jobId, { onPage, onStatus, seen = new Set() } = {}) {
   try {
     for (;;) {
       try {
-        job = await api(`/api/scan-jobs/${jobId}`);
+        job = await api(`api/scan-jobs/${jobId}`);
         misses = 0;
       } catch (e) {
         if (e.status === 404) throw new Error('Scan-Auftrag ist auf dem Server nicht mehr vorhanden.');
@@ -2116,7 +2118,7 @@ async function followJob(jobId, { onPage, onStatus, seen = new Set() } = {}) {
 
 async function createScanJob({ pages, delay, target = 'doc', dpi }) {
   try {
-    return await api('/api/scan-jobs', {
+    return await api('api/scan-jobs', {
       method: 'POST',
       body: { pages, delay, dpi: dpi || settings.scanDpi, color: settings.scanColor, target },
     });
@@ -2134,7 +2136,7 @@ async function fetchScannedPage({ dpi } = {}) {
     const end = await followJob(job.id, { onPage: async (f) => { file = f; } });
     if (!file) throw new Error(end?.error || end?.message || 'Keine Seite erhalten');
   } finally {
-    api(`/api/scan-jobs/${job.id}`, { method: 'DELETE' }).catch(() => {});
+    api(`api/scan-jobs/${job.id}`, { method: 'DELETE' }).catch(() => {});
   }
   return file;
 }
@@ -2177,7 +2179,7 @@ async function startStudioScan() {
     // Seiten des Dokuments gemeinsam sicher auf dem Server.
     if (studioJob) {
       try {
-        await api(`/api/scan-jobs/${studioJob.id}/resume`, { method: 'POST', body: { more: total } });
+        await api(`api/scan-jobs/${studioJob.id}/resume`, { method: 'POST', body: { more: total } });
         await attachJobToStudio(studioJob.id, { seen: studioJob.seen });
         return;
       } catch (e) {
@@ -2196,14 +2198,14 @@ async function startStudioScan() {
 
 function cancelScan() {
   batch.cancel = true;
-  if (batch.jobId) api(`/api/scan-jobs/${batch.jobId}/cancel`, { method: 'POST' }).catch(() => {});
+  if (batch.jobId) api(`api/scan-jobs/${batch.jobId}/cancel`, { method: 'POST' }).catch(() => {});
 }
 
 function dropStudioJob() {
   if (!studioJob) return;
   const id = studioJob.id;
   studioJob = null;
-  api(`/api/scan-jobs/${id}`, { method: 'DELETE' }).catch(() => {});
+  api(`api/scan-jobs/${id}`, { method: 'DELETE' }).catch(() => {});
   refreshJobBanner();
 }
 
@@ -2240,7 +2242,7 @@ async function refreshJobBanner() {
   const el = $('#jobBanner');
   if (!backend.jobs || !el) return;
   let jobs = [];
-  try { jobs = (await api('/api/scan-jobs')).jobs || []; } catch { return; }
+  try { jobs = (await api('api/scan-jobs')).jobs || []; } catch { return; }
   bannerJobs = jobs.filter((j) => j.target === 'doc' && j.id !== studioJob?.id && j.id !== batch.jobId && (j.pages.length || j.live));
   el.classList.toggle('hidden', !bannerJobs.length);
   el.innerHTML = bannerJobs.map((j) => {
@@ -2266,8 +2268,8 @@ $('#jobBanner')?.addEventListener('click', async (e) => {
   if (b.dataset.jobAct === 'drop') {
     const ok = await confirmDialog('Scan verwerfen?', `${plural(job.pages.length, 'eingelesene Seite wird', 'eingelesene Seiten werden')} gelöscht.`, 'Verwerfen', 'danger');
     if (!ok) return;
-    if (job.live) await api(`/api/scan-jobs/${id}/cancel`, { method: 'POST' }).catch(() => {});
-    await api(`/api/scan-jobs/${id}`, { method: 'DELETE' }).catch(() => {});
+    if (job.live) await api(`api/scan-jobs/${id}/cancel`, { method: 'POST' }).catch(() => {});
+    await api(`api/scan-jobs/${id}`, { method: 'DELETE' }).catch(() => {});
     refreshJobBanner();
     return;
   }
@@ -2372,7 +2374,7 @@ async function checkScanner() {
   }
   setScannerPills('busy', 'wird geprüft …');
   try {
-    const data = await api('/api/scanner/status');
+    const data = await api('api/scanner/status');
     if (!data.ok) throw new Error(data.error || 'nicht erreichbar');
     backend.scannerModel = data.model;
     scanCaps.resolutions = data.resolutions || null;
@@ -2563,7 +2565,7 @@ let backendInit = { profile: false, raw: false };
 
 async function fetchConfig() {
   try {
-    const res = await fetch('/api/config', { cache: 'no-store' });
+    const res = await fetch('api/config', { cache: 'no-store' });
     if (!res.ok) return false;
     const cfg = await res.json();
     Object.assign(backend, {
@@ -2653,7 +2655,7 @@ let serverCfg = null;
 
 async function loadServerSettings() {
   try {
-    serverCfg = await api('/api/settings');
+    serverCfg = await api('api/settings');
   } catch {
     return;
   }
@@ -2690,7 +2692,7 @@ function fillServerSettings() {
 
 async function saveServerSettings(patch, okText) {
   try {
-    serverCfg = await api('/api/settings', { method: 'PUT', body: patch });
+    serverCfg = await api('api/settings', { method: 'PUT', body: patch });
     fillServerSettings();
     await fetchConfig();
     applyBackendUi();
@@ -2719,7 +2721,7 @@ $('#scannerSearchBtn').addEventListener('click', async () => {
   try {
     // Das Netz, in dem das Handy/der Rechner die App geöffnet hat, ist meist auch das des Scanners
     const near = /^\d+\.\d+\.\d+\.\d+$/.test(location.hostname) ? location.hostname : '';
-    const r = await api(`/api/scanner/discover?near=${encodeURIComponent(near)}`);
+    const r = await api(`api/scanner/discover?near=${encodeURIComponent(near)}`);
     if (!r.found?.length) {
       box.innerHTML = `<p class="faint">Kein Scanner gefunden${r.nets?.length ? ` (gesucht in ${r.nets.map((n) => `${n}.x`).join(', ')})` : ''}. ${r.hint || 'Ist das Gerät an und im selben Netz? Adresse sonst von Hand eintragen.'}</p>`;
       return;
@@ -2765,7 +2767,7 @@ $('#paperlessTestBtn').addEventListener('click', async () => {
   info.textContent = 'Teste …';
   try {
     const p = paperlessPatch();
-    const r = await api('/api/paperless/test', { method: 'POST', body: { url: p.paperlessUrl, token: p.paperlessToken } });
+    const r = await api('api/paperless/test', { method: 'POST', body: { url: p.paperlessUrl, token: p.paperlessToken } });
     if (!r.ok) throw new Error(r.error);
     info.className = 'field-hint ok';
     info.textContent = `Verbunden${r.version ? ` mit Paperless ${r.version}` : ''}${r.documents != null ? ` · ${r.documents} Dokumente` : ''}. Jetzt „Speichern“.`;

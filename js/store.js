@@ -75,7 +75,7 @@ function scheduleUpload() {
       status('syncing', 'Wird auf dem Server gespeichert …');
       const payload = {};
       for (const k of SYNC_KEYS) payload[k] = (await kvGetLocal(k)) ?? (k === 'settings' ? {} : []);
-      const res = await fetch('/api/profile', {
+      const res = await fetch('api/profile', {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
@@ -92,7 +92,7 @@ function scheduleUpload() {
 export async function pullServerProfile() {
   if (!serverProfile) return false;
   try {
-    const res = await fetch('/api/profile', { cache: 'no-store' });
+    const res = await fetch('api/profile', { cache: 'no-store' });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const data = await res.json();
     let got = false;

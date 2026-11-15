@@ -40,13 +40,13 @@ export function setStatus(text, kind = '') {
   el.className = `inline-status ${kind}`;
 }
 
-const fileUrl = (name) => `/api/raw/file?name=${encodeURIComponent(name)}`;
+const fileUrl = (name) => `api/raw/file?name=${encodeURIComponent(name)}`;
 
 // ---------------------------------------------------------------- Liste
 
 export async function refresh() {
   try {
-    const res = await fetch('/api/raw', { cache: 'no-store' });
+    const res = await fetch('api/raw', { cache: 'no-store' });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const data = await res.json();
     state.files = data.files || [];
@@ -161,7 +161,7 @@ export async function deleteFiles(names) {
   let done = 0;
   for (const name of names) {
     try {
-      const res = await fetch(`/api/raw?name=${encodeURIComponent(name)}`, { method: 'DELETE' });
+      const res = await fetch(`api/raw?name=${encodeURIComponent(name)}`, { method: 'DELETE' });
       if (res.ok) done++;
     } catch { /* nächste Datei */ }
   }
@@ -190,7 +190,7 @@ export async function uploadFiles(files, { quiet = false } = {}) {
     const f = list[i];
     if (!quiet) setStatus(`Datei ${i + 1}/${list.length} wird abgelegt …`);
     try {
-      const res = await fetch(`/api/raw?name=${encodeURIComponent(f.name || 'datei')}`, {
+      const res = await fetch(`api/raw?name=${encodeURIComponent(f.name || 'datei')}`, {
         method: 'POST',
         headers: { 'Content-Type': f.type || 'application/octet-stream' },
         body: await f.arrayBuffer(),

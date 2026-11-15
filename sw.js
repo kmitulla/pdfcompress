@@ -28,6 +28,7 @@ const APP = [
   './js/zoompan.js',
   './js/suggest.js',
   './js/blank.js',
+  './js/embed.js',
   './icons/icon.svg',
   './icons/favicon-32.png',
   './icons/apple-touch-icon.png',

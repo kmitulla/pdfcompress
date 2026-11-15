@@ -2144,3 +2144,18 @@ input[type="checkbox"] { accent-color: var(--accent); width: 18px; height: 18px;
   .doc-filter .seg button { flex: 1; }
   .sheet-actions-row { bottom: calc(-1 * max(20px, env(safe-area-inset-bottom))); }
 }
+
+/* ─────────────── Eingebettet (z. B. in „Digioffice“, ?embed) ─────────────── */
+/* Die umgebende Oberfläche übernimmt Navigation und Hinzufügen-Knopf.            */
+
+.embedded .sidebar,
+.embedded .tabbar { display: none; }
+.embedded .app { grid-template-columns: minmax(0, 1fr) var(--insp-w); }
+.embedded body::before { opacity: 0.5; }
+@media (max-width: 1180px) {
+  .embedded .app { grid-template-columns: minmax(0, 1fr); }
+}
+@media (max-width: 760px) {
+  .embedded { --tabbar-h: 0px; }
+  .embedded .view { padding-top: 14px; }
+}
