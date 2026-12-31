@@ -50,6 +50,7 @@ const P = {
   signature: '<path d="M3 17c3-6 5 3 7-1s3-8 5-4 2 5 6 5"/><path d="M3 21h18"/>',
   text: '<path d="M5 6.5V5h14v1.5M12 5v14M9 19h6"/>',
   marker: '<path d="M9 15l-3 5 5-2 9-9a2.5 2.5 0 00-3.5-3.5z"/><path d="M6.5 20H3"/>',
+  highlight: '<path d="M4 9.5h16v5H4z" fill="currentColor" fill-opacity=".28" stroke="none"/><path d="M4 12h16M4 5h9M4 19h12"/>',
   stamp: '<path d="M8 10.5a4 4 0 118 0c0 2-1.5 2.5-1.5 4h-5C9.5 13 8 12.5 8 10.5z"/><path d="M5 18.5h14M4 21.5h16"/>',
   sliders: '<path d="M4 7h10M18 7h2M4 17h4M12 17h8"/><circle cx="16" cy="7" r="2"/><circle cx="10" cy="17" r="2"/>',
   eye: '<path d="M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12z"/><circle cx="12" cy="12" r="3"/>',

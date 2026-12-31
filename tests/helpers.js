@@ -247,3 +247,19 @@ export async function clearServerDocs(base = 'http://127.0.0.1:8823') {
     for (const d of docs) await fetch(`${base}/api/docs/${d.id}`, { method: 'DELETE' });
   } catch { /* Server (noch) nicht da */ }
 }
+
+/**
+ * Adresse, die ein Klick in einem neuen Tab öffnet. Das Test-Chromium hat keinen
+ * PDF-Betrachter (es lädt PDFs herunter), deshalb zählt hier nur die Adresse.
+ */
+export async function openedUrl(page, selector) {
+  await page.evaluate(() => {
+    window.__opened = null;
+    window.open = (url, target) => { window.__opened = { url: String(url), target }; return {}; };
+  });
+  await page.click(selector);
+  await page.waitForFunction(() => window.__opened);
+  const { url, target } = await page.evaluate(() => window.__opened);
+  if (target !== '_blank') throw new Error(`Ziel ${target} statt neuem Tab`);
+  return url;
+}

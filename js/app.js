@@ -18,15 +18,16 @@ import {
 import { hydrateIcons, icon } from './icons.js';
 import {
   $, $$, toast, dialog, confirmDialog, fmtSize, fmtPct, escapeHtml, plural, sleep,
-  downloadBytes, openInBrowser, canShareFiles, shareBytes,
+  downloadBytes, openInBrowser, openUrl, canShareFiles, shareBytes,
 } from './ui.js';
 import { mergePdfs } from './pdfkit.js';
 import { setServerOcr } from './ocr.js';
 import { createZoomPan } from './zoompan.js';
 import { findDates, suggestTitle, isGenericName } from './suggest.js';
 import { isBlankUrl } from './blank.js';
+import { TEXT_LAYER_VERSION } from './textlayer.js';
 
-const APP_VERSION = '2.4.0';
+const APP_VERSION = '2.5.0';
 
 hydrateIcons();
 
@@ -107,8 +108,14 @@ function optsFor(doc, key = doc.profile) {
 
 const sigFor = (doc) => `${doc.rev}|${JSON.stringify(optsFor(doc))}`;
 const simSigFor = (doc) => `${doc.rev}|${doc.a4}|${doc.profile}|${JSON.stringify(doc.tune)}|${JSON.stringify(doc.pageProfiles)}`;
-const hasFresh = (doc) => !!doc.result && doc.resultSig === sigFor(doc);
-const isStale = (doc) => !!doc.result && doc.resultSig !== sigFor(doc);
+// Am Ergebnis hängt zusätzlich die Fassung der Textebene („|t2“). Sie macht ein
+// älteres Ergebnis nicht ungültig, zählt beim Abgleich aber als eigenes Ergebnis.
+const hasTextLayer = (doc) => !!doc.ocr && PRESETS[doc.profile]?.mode !== 'lossless';
+const resultBase = (doc) => String(doc.resultSig || '').replace(/\|t\d+$/, '');
+const hasFresh = (doc) => !!doc.result && resultBase(doc) === sigFor(doc);
+const isStale = (doc) => !!doc.result && resultBase(doc) !== sigFor(doc);
+/** Fertig, aber noch mit der alten Textebene (Markieren im PDF sprang in andere Zeilen). */
+const hasOldText = (doc) => hasFresh(doc) && hasTextLayer(doc) && !doc.resultSig.endsWith(`|t${TEXT_LAYER_VERSION}`);
 const outName = (doc) => `${doc.name || 'Dokument'}.pdf`;
 
 function cleanName(name) {
@@ -166,7 +173,7 @@ const selected = () => docById(state.selectedId);
 
 const PERSIST_FIELDS = ['id', 'name', 'kind', 'edited', 'rawSources', 'pages', 'thumb', 'profile', 'ocr', 'ocrAuto', 'a4',
   'tune', 'pageProfiles', 'resultSig', 'sent', 'savedDir', 'delivered', 'rev', 'rawCleaned', 'created', 'paperlessMeta', 'nameDismissed'];
-const SYNC_STATE = ['updatedAt', 'synced', 'srvRev', 'srvResultSig'];
+const SYNC_STATE = ['updatedAt', 'synced', 'dirty', 'srvRev', 'srvResultSig'];
 const savedSig = new Map();   // id -> Signatur des gespeicherten Stands
 const pendingDeletes = new Set();   // auf dem Server noch zu löschen
 let saveTimer = null;
@@ -237,7 +244,8 @@ async function restoreDocs() {
       d.status = d.result ? 'done' : 'idle';
       d.message = '';
       d.progress = d.result ? 1 : 0;
-      d.dirty = !d.synced;
+      // Vor dem Hochladen geschlossen? Dann ist das noch offen.
+      d.dirty = !d.synced || !!rec.dirty;
       state.docs.push(d);
       savedSig.set(d.id, persistSig(d));
     }
@@ -267,19 +275,37 @@ function metaFor(d) {
   return m;
 }
 
+/**
+ * Ein Dokument hochladen. Es kann sich währenddessen ändern (die Komprimierung
+ * wird fertig, jemand benennt um): deshalb gilt es schon ZU BEGINN als sauber –
+ * was danach kommt, setzt `dirty` neu und geht im nächsten Durchlauf hoch.
+ */
 async function pushDoc(d) {
-  if (d.srvRev !== d.rev) {
-    await sendBytes(`api/docs/${d.id}/original`, d.bytes);
-    d.srvRev = d.rev;
-  }
-  if (d.result && d.srvResultSig !== d.resultSig) {
-    await sendBytes(`api/docs/${d.id}/result`, d.result);
-    d.srvResultSig = d.resultSig;
-  }
-  if (!d.result) d.srvResultSig = null;
-  await api(`api/docs/${d.id}`, { method: 'PUT', body: metaFor(d) });
-  d.synced = true;
   d.dirty = false;
+  try {
+    const { rev, resultSig } = d;
+    if (d.srvRev !== rev) {
+      await sendBytes(`api/docs/${d.id}/original`, d.bytes);
+      d.srvRev = rev;
+    }
+    if (d.result && d.resultSig === resultSig && d.srvResultSig !== resultSig) {
+      await sendBytes(`api/docs/${d.id}/result`, d.result);
+      d.srvResultSig = resultSig;
+    }
+    if (d.rev !== rev || d.resultSig !== resultSig) {
+      // Inzwischen überholt: Angaben und Dateien würden nicht zusammenpassen
+      d.dirty = true;
+      sync.again = true;
+      return;
+    }
+    const meta = metaFor(d);
+    if (!meta.hasResult) d.srvResultSig = null;   // der Server räumt sein Ergebnis dann weg
+    await api(`api/docs/${d.id}`, { method: 'PUT', body: meta });
+    d.synced = true;
+  } catch (e) {
+    d.dirty = true;
+    throw e;
+  }
   await storeLocal(d);
 }
 
@@ -288,6 +314,9 @@ function pushDocs() {
   if (!backend.docs) return null;
   if (sync.pushing) { sync.again = true; return sync.pushing; }
   sync.pushing = (async () => {
+    // Erst nach der Zuweisung oben loslegen: gibt es nichts zu tun, wäre der
+    // Durchlauf sonst schon fertig, bevor er eingetragen ist – und bliebe es ewig.
+    await null;
     try {
       do {
         sync.again = false;
@@ -351,6 +380,8 @@ async function pullDocs() {
         if (pendingDeletes.has(r.id)) continue;
         if (!r.pages) continue;   // unbrauchbare Altlast (früher mitsynchronisiert)
         let d = docById(r.id);
+        // Hier neuer als auf dem Server: ein Hochladen ging verloren – nachholen
+        if (d && !busyDoc(d) && (d.updatedAt || 0) > (r.updatedAt || 0)) d.dirty = true;
         if (d && (busyDoc(d) || d.dirty || (d.updatedAt || 0) >= (r.updatedAt || 0))) continue;
         let bytes;
         let result;
@@ -533,6 +564,9 @@ async function pump() {
     renderDoc(doc);
     if (doc.id === state.selectedId) renderInspector();
     const sig = sigFor(doc);
+    // Nur die Textebene erneuern: was schon bei Paperless ist, nicht erneut senden
+    const wasSent = !!doc.renewing && doc.sent && resultBase(doc) === sig;
+    doc.renewing = false;
     const t0 = performance.now();
     try {
       const opts = optsFor(doc);
@@ -550,11 +584,11 @@ async function pump() {
         if (alt.length < out.length) { out = alt; fellBack = true; }
       }
       doc.result = out;
-      doc.resultSig = sig;
+      doc.resultSig = hasTextLayer(doc) ? `${sig}|t${TEXT_LAYER_VERSION}` : sig;
       doc.status = 'done';
-      doc.sent = false;
+      doc.sent = wasSent;
       doc.savedDir = false;
-      doc.delivered = false;
+      doc.delivered = wasSent;
       doc.progress = 1;
       const secs = (performance.now() - t0) / 1000;
       doc.message = fellBack
@@ -567,7 +601,7 @@ async function pump() {
       // Nach der Texterkennung gibt es meist genug Text für einen Namensvorschlag
       await offerNameSuggestion(doc);
       if (state.outDir) await saveToDir(doc, { quiet: true });
-      if (backend.consume && settings.autoPaperless) await sendToPaperless(doc, { quiet: true, meta: doc.paperlessMeta || null });
+      if (backend.consume && settings.autoPaperless && !wasSent) await sendToPaperless(doc, { quiet: true, meta: doc.paperlessMeta || null });
     } catch (e) {
       if (e?.name === 'AbortError') {
         doc.status = 'idle';
@@ -617,11 +651,31 @@ function downloadDoc(doc) {
   doc.delivered = true;
 }
 
+/**
+ * Direktansicht in einem neuen Browser-Tab – wie „Ansehen“ in Paperless. Zeigt
+ * das fertige PDF; solange es keins (oder nur ein veraltetes) gibt, das Original.
+ *
+ * Mit eigenem Server bekommt der Tab eine echte Adresse mit Dateinamen: die
+ * lässt sich neu laden und funktioniert auch in der iPhone-App vom
+ * Startbildschirm, wo Safari lokale Blob-Adressen nicht anzeigt.
+ */
 function openDoc(doc, original = false) {
-  const bytes = original ? doc.bytes : resultOrToast(doc);
-  if (!bytes) return;
-  openInBrowser(bytes, original ? `${doc.name} (Original).pdf` : outName(doc));
-  if (!original) doc.delivered = true;
+  const useResult = !original && hasFresh(doc);
+  const bytes = useResult ? doc.result : doc.bytes;
+  const name = useResult ? outName(doc) : `${doc.name} (Original).pdf`;
+  const uploaded = doc.synced && (useResult ? doc.srvResultSig === doc.resultSig : doc.srvRev === doc.rev);
+  if (backend.docs && uploaded && navigator.onLine !== false) {
+    const v = encodeURIComponent(`${doc.rev}-${bytes.length}`);
+    openUrl(new URL(`api/docs/${doc.id}/${useResult ? 'result' : 'original'}/${encodeURIComponent(name)}?v=${v}`, document.baseURI).href);
+  } else if (backend.docs && navigator.standalone && navigator.onLine !== false) {
+    // iPhone-App, aber noch nicht hochgeladen: gleich sichern statt leerer Seite
+    saveDocsNow().catch(() => {});
+    toast('Wird noch auf dem Server gesichert – bitte gleich noch einmal tippen', 'info', 3500);
+    return;
+  } else {
+    openInBrowser(bytes, name);
+  }
+  if (useResult) doc.delivered = true;
 }
 
 async function shareDoc(doc) {
@@ -1084,7 +1138,7 @@ function docCardHtml(d) {
       <div class="progress ${busy ? '' : 'hidden'}"><div style="width:${Math.round(d.progress * 100)}%"></div></div>
       <div class="doc-status ${d.status === 'error' ? 'err' : ''}">${escapeHtml(d.message)}</div>
     </div>
-    <div class="doc-actions">${a ? `<button class="btn btn-small ${a.cls} ${a.busy ? 'busy' : ''}" data-act="${a.act}">${icon(a.icon, { size: 16 })}<span>${a.label}</span></button>` : ''}</div>`;
+    <div class="doc-actions">${d.pages ? `<button class="btn btn-small doc-open" data-act="open" title="Im Browser ansehen" aria-label="${escapeHtml(d.name)} im Browser ansehen">${icon('external', { size: 16 })}<span>Ansehen</span></button>` : ''}${a ? `<button class="btn btn-small ${a.cls} ${a.busy ? 'busy' : ''}" data-act="${a.act}">${icon(a.icon, { size: 16 })}<span>${a.label}</span></button>` : ''}</div>`;
 }
 
 function renderDoc(d) {
@@ -1237,6 +1291,7 @@ function selectDoc(doc, openDrawer = false) {
 function runAction(doc, act) {
   switch (act) {
     case 'compress': enqueue(doc); break;
+    case 'renewText': doc.renewing = true; enqueue(doc); break;
     case 'cancel': cancelDoc(doc); break;
     case 'paperless': askAndSend(doc); break;
     case 'applyName': if (doc.nameSuggestion) { doc.name = cleanName(doc.nameSuggestion); doc.nameSuggestion = null; afterDocChange(doc); } break;
@@ -1326,12 +1381,13 @@ function inspectorHtml(d) {
         <div class="result-note">${escapeHtml(presetName(d.profile))}${d.ocr && !lossless ? ' · durchsuchbar' : ''}${d.a4 ? ' · DIN A4' : ''}</div>
         <div class="action-grid">
           <button class="action" data-act="preview">${icon('eye')}Vorschau</button>
-          <button class="action" data-act="open">${icon('external')}Öffnen</button>
+          <button class="action" data-act="open" title="PDF in einem neuen Browser-Tab ansehen">${icon('external')}Ansehen</button>
           <button class="action" data-act="share">${icon('share')}Teilen</button>
           <button class="action" data-act="download">${icon('download')}Laden</button>
           ${backend.consume ? `<button class="action ${d.sent ? 'done' : ''}" data-act="paperless" ${d.sending ? 'disabled' : ''}>${icon(d.sent ? 'checkCircle' : d.sending ? 'spinner' : 'send')}${d.sent ? 'Gesendet' : 'Paperless'}</button>` : ''}
           ${state.outDir ? `<button class="action ${d.savedDir ? 'done' : ''}" data-act="folder">${icon('folder')}Ordner</button>` : ''}
         </div>
+        ${hasOldText(d) ? `<div class="text-renew">${icon('text_search', { size: 16 })}<span>Text lässt sich jetzt genauer markieren.</span><button class="btn btn-small" data-act="renewText">Neu erstellen</button></div>` : ''}
       </div>
     </div>` : '';
 
@@ -1410,7 +1466,7 @@ function inspectorHtml(d) {
       <div class="insp-links">
         <button class="btn btn-small" data-act="preview">${icon('eye', { size: 16 })}<span>Vorschau</span></button>
         <button class="btn btn-small" data-act="edit" ${busy ? 'disabled' : ''}>${icon('pen', { size: 16 })}<span>Bearbeiten</span></button>
-        <button class="btn btn-small" data-act="openOriginal">${icon('external', { size: 16 })}<span>Original</span></button>
+        <button class="btn btn-small" data-act="openOriginal" title="Original in einem neuen Browser-Tab ansehen">${icon('external', { size: 16 })}<span>Original</span></button>
         ${d.pages > 1 ? `<button class="btn btn-small" data-act="split" ${busy ? 'disabled' : ''} title="In mehrere Dokumente trennen">${icon('layers', { size: 16 })}<span>Aufteilen</span></button>` : ''}
         <button class="btn btn-small btn-danger-ghost" data-act="remove">${icon('trash', { size: 16 })}<span>Entfernen</span></button>
       </div>
@@ -1547,17 +1603,32 @@ function syncRangeFill(el) {
 
 // ---------------------------------------------------------------- Bearbeiten (Editor)
 
+/**
+ * Farbmarkierungen überleben „Scan S/W“ und „Graustufen“ nicht (Gelb wird weiß).
+ * Nur die markierten Seiten bekommen deshalb als Seitenausnahme „Scan Farbe“.
+ */
+function keepMarkColor(doc, marked) {
+  const mode = PRESETS[doc.profile]?.colorMode;
+  if (!marked.length || (mode !== 'bw' && mode !== 'gray')) return;
+  for (const p of marked) doc.pageProfiles[p] = 'extrem-farbe';
+  toast(`${plural(marked.length, 'markierte Seite bleibt', 'markierte Seiten bleiben')} farbig (${presetName('extrem-farbe')})`, 'info', 4500);
+}
+
 async function editDoc(doc) {
   if (doc.status === 'working') return;
   const pseudo = { file: new File([doc.bytes], outName(doc), { type: 'application/pdf' }), editedBytes: doc.bytes };
   try {
-    await openEditor(pseudo, async (edited) => {
+    await openEditor(pseudo, async (edited, { marked = [], order = [] } = {}) => {
       doc.bytes = edited;
       doc.rev++;
       doc.edited = true;
       doc.sim = null;
       doc.message = 'Bearbeitet – bitte komprimieren';
+      // Seitenausnahmen wandern mit ihrer Seite mit (Reihenfolge kann sich ändern)
+      const before = doc.pageProfiles || {};
       doc.pageProfiles = {};
+      order.forEach((src, i) => { if (before[src]) doc.pageProfiles[i + 1] = before[src]; });
+      keepMarkColor(doc, marked);
       try {
         doc.pages = await countPages(edited);
         doc.thumb = (await renderPageImage(edited, 1, 180)).url;
@@ -1567,7 +1638,7 @@ async function editDoc(doc) {
       renderToolbar();
       if (settings.autoCompress) enqueue(doc);
       else maybeAutoSimulate(doc);
-    });
+    }, { ocrLang: settings.ocrLang || 'deu' });
   } catch (e) {
     toast(`Editor konnte nicht starten: ${e?.message || e}`, 'err', 5000);
   }
@@ -1764,6 +1835,7 @@ async function renderViewerSize(d) {
 }
 
 $('#viewerClose').addEventListener('click', closeViewer);
+$('#viewerOpen').addEventListener('click', () => { if (viewer.doc) openDoc(viewer.doc, viewer.mode === 'original'); });
 $('#viewerPrev').addEventListener('click', () => viewerGo(-1));
 $('#viewerNext').addEventListener('click', () => viewerGo(1));
 $('#viewerZoomIn').addEventListener('click', () => zoomViewerAtCenter(zp.zoom * 1.5));
