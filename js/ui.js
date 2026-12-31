@@ -170,9 +170,16 @@ export function downloadBytes(bytes, name, type = 'application/pdf') {
 export function openInBrowser(bytes, name) {
   const file = new File([bytes], name, { type: 'application/pdf' });
   const url = URL.createObjectURL(file);
+  const ok = openUrl(url);
+  setTimeout(() => URL.revokeObjectURL(url), 10 * 60 * 1000);
+  return ok;
+}
+
+/** Adresse in einem neuen Tab öffnen – ebenfalls direkt aus dem Klick heraus. */
+export function openUrl(url) {
   const win = window.open(url, '_blank');
   if (!win) {
-    // Popup blockiert (oder iOS-Standalone): im selben Tab anzeigen
+    // Popup blockiert (oder iOS-Standalone): als Link versuchen
     const a = document.createElement('a');
     a.href = url;
     a.target = '_blank';
@@ -181,7 +188,6 @@ export function openInBrowser(bytes, name) {
     a.click();
     a.remove();
   }
-  setTimeout(() => URL.revokeObjectURL(url), 10 * 60 * 1000);
   return !!win;
 }
 

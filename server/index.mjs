@@ -110,6 +110,37 @@ function sendJson(res, status, obj) {
   res.end(body);
 }
 
+/** PDF zum Ansehen ausliefern – mit Teilabrufen, wie Safari sie bei PDFs macht. */
+function sendPdfInline(req, res, data, rawName) {
+  let name = 'Dokument.pdf';
+  try { name = decodeURIComponent(rawName); } catch { /* Name egal */ }
+  const ascii = name.replace(/[^\x20-\x7e]|["\\%]/g, '_');
+  const utf8 = encodeURIComponent(name).replace(/['()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
+  const head = {
+    'Content-Type': 'application/pdf',
+    'Content-Disposition': `inline; filename="${ascii}"; filename*=UTF-8''${utf8}`,
+    'Cache-Control': 'private, no-cache',
+    'Accept-Ranges': 'bytes',
+    'X-Content-Type-Options': 'nosniff',
+  };
+  let status = 200;
+  let part = data;
+  const r = /^bytes=(\d*)-(\d*)$/.exec(req.headers.range || '');
+  if (r && (r[1] || r[2])) {
+    const start = r[1] ? Number(r[1]) : Math.max(0, data.length - Number(r[2]));
+    const end = r[1] && r[2] ? Math.min(Number(r[2]), data.length - 1) : data.length - 1;
+    if (start > end) {
+      res.writeHead(416, { 'Content-Range': `bytes */${data.length}` });
+      return res.end();
+    }
+    status = 206;
+    part = data.subarray(start, end + 1);
+    head['Content-Range'] = `bytes ${start}-${end}/${data.length}`;
+  }
+  res.writeHead(status, { ...head, 'Content-Length': part.length });
+  return res.end(req.method === 'HEAD' ? undefined : part);
+}
+
 function readBody(req, limit = MAX_UPLOAD) {
   return new Promise((resolve, reject) => {
     const chunks = [];
@@ -294,6 +325,18 @@ async function handleApi(req, res, url) {
   if (url.pathname === '/api/docs' && req.method === 'GET') {
     if (!profileEnabled) return sendJson(res, 501, { error: 'Server-Speicher nicht verfügbar (DATA_DIR).' });
     return sendJson(res, 200, { docs: await docStore.listDocs(), now: Date.now() });
+  }
+  // Direktansicht im Browser: /api/docs/<id>/result/<Name>.pdf – eine echte
+  // Adresse mit Dateiname (wie „Ansehen“ in Paperless), zeigt statt lädt herunter.
+  const vm = /^\/api\/docs\/([\w-]{1,64})\/(original|result)\/[^/]+$/.exec(url.pathname);
+  if (vm && (req.method === 'GET' || req.method === 'HEAD')) {
+    if (!profileEnabled) return sendJson(res, 501, { error: 'Server-Speicher nicht verfügbar (DATA_DIR).' });
+    try {
+      return sendPdfInline(req, res, await docStore.getFile(vm[1], vm[2]), url.pathname.split('/').pop());
+    } catch (e) {
+      if (e.code === 'ENOENT') return sendJson(res, 404, { error: 'Dokument nicht (mehr) auf dem Server.' });
+      return sendJson(res, 500, { error: e.message });
+    }
   }
   const dm = /^\/api\/docs\/([\w-]{1,64})(?:\/(original|result))?$/.exec(url.pathname);
   if (dm) {

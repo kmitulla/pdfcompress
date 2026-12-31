@@ -57,7 +57,7 @@ export function parseTsv(tsv) {
     if (!text || !(conf >= 0)) continue;
     const x0 = +c[6];
     const y0 = +c[7];
-    words.push({ text, confidence: conf, bbox: { x0, y0, x1: x0 + +c[8], y1: y0 + +c[9] } });
+    words.push({ text, confidence: conf, bbox: { x0, y0, x1: x0 + +c[8], y1: y0 + +c[9] }, line: `${c[2]}.${c[3]}.${c[4]}` });
   }
   return words;
 }

@@ -8,6 +8,8 @@ import { listSignatures, saveSignature, deleteSignature, listStamps, saveStamp, 
 import { hydrateIcons, icon } from './icons.js';
 import { toast, alertDialog, confirmDialog } from './ui.js';
 import { normalizePageA4 } from './pdfkit.js';
+import { recognizePage, releaseOcrSoon } from './ocr.js';
+import { layoutLines, linesFromPdfText, lineAt, selectText } from './textlayer.js';
 
 const pdfjsLib = await import('../vendor/pdfjs/pdf.min.mjs');
 if (!pdfjsLib.GlobalWorkerOptions.workerSrc) {
@@ -18,6 +20,7 @@ const A4 = [595.28, 841.89];
 // Abstand Oberkante → Grundlinie der ersten Zeile (Anteil der Schriftgröße);
 // gilt für Vorschau und PDF gleichermaßen, damit Text dort landet, wo er stand.
 const TEXT_ASCENT = 0.8;
+const MARK_OPACITY = 0.55;
 const $ = (sel, root = document) => root.querySelector(sel);
 
 function hexToRgb(hex) {
@@ -80,8 +83,14 @@ async function drawObjectsOnPage(newDoc, page, objects, viewW, viewH, fonts, ass
           borderColor: color,
           borderWidth: o.width,
           borderOpacity: o.opacity ?? 1,
+          // Marker wie ein echter Textmarker: Schrift darunter bleibt schwarz
+          ...((o.opacity ?? 1) < 1 ? { blendMode: PDFLib.BlendMode.Multiply } : {}),
           borderLineCap: PDFLib.LineCapStyle.Round,
         });
+      }
+    } else if (o.type === 'mark') {
+      for (const r of o.rects) {
+        page.drawRectangle({ x: r.x, y: viewH - r.y - r.h, width: r.w, height: r.h, color, opacity: MARK_OPACITY, blendMode: PDFLib.BlendMode.Multiply });
       }
     } else if (o.type === 'rect') {
       page.drawRectangle({ x: o.x, y: viewH - o.y - o.h, width: o.w, height: o.h, color });
@@ -344,6 +353,7 @@ const TOOLS = [
   { id: 'sign', icon: 'signature', label: 'Unterschrift' },
   { id: 'text', icon: 'text', label: 'Text' },
   { id: 'stamp', icon: 'stamp', label: 'Stempel' },
+  { id: 'mark', icon: 'highlight', label: 'Markieren' },
   { id: 'draw', icon: 'pen', label: 'Stift' },
   { id: 'whiteout', icon: 'whiteout', label: 'Abdecken' },
   { id: 'redact', icon: 'marker', label: 'Schwärzen' },
@@ -354,11 +364,12 @@ const TOOLS = [
 const SHEET_TOOLS = new Set(['sign', 'stamp', 'image']);
 
 const INK_COLORS = ['#111111', '#1b2a80', '#1d4ed8', '#c00000', '#15803d'];
+const MARK_COLORS = ['#ffd60a', '#7ddc5a', '#5ac8fa', '#ff8fb1', '#ffab40'];
 const STAMP_COLORS = ['#c00000', '#1d4ed8', '#15803d', '#111111'];
 const STAMP_PRESETS = ['BEZAHLT', 'ERLEDIGT', 'ERHALTEN', 'EINGEGANGEN', 'GEPRÜFT', 'KOPIE', 'ENTWURF'];
 const TYPE_NAME = {
   text: 'Text', image: 'Bild', 'sig-image': 'Unterschrift', 'sig-vector': 'Unterschrift',
-  rect: 'Schwärzung', stamp: 'Stempel', ink: 'Zeichnung',
+  rect: 'Schwärzung', stamp: 'Stempel', ink: 'Zeichnung', mark: 'Markierung',
 };
 
 let ed = null; // aktiver Editor-Zustand
@@ -504,12 +515,23 @@ async function renderPageView() {
   $('#edNext').disabled = ed.pageIdx >= ed.state.pages.length - 1;
   layoutPage();
   renderOverlay();
+  if (ed.tool === 'mark') loadPageText();
 }
 
 /** Seitengröße an die Bühne anpassen (ohne neu zu rendern). */
 function layoutPage() {
   if (!ed) return;
   const s = ed.fitScale();
+  // Bedienfeld klappt auf/zu, Handy gedreht: eine vergrößerte Seite bleibt so
+  // groß und dort, wo sie auf dem Bildschirm ist
+  const stageH = $('#edStage').clientHeight;
+  if (ed.zoom > 1 && ed.fitFor === ed.pagePt) {
+    ed.zoom = Math.min(8, Math.max(1, (ed.zoom * ed.lastFit) / s));
+    ed.pan.y -= (stageH - ed.lastStageH) / 2;
+  }
+  ed.lastFit = s;
+  ed.lastStageH = stageH;
+  ed.fitFor = ed.pagePt;
   const pageEl = $('#edPage');
   pageEl.style.width = `${ed.pagePt.w * s}px`;
   pageEl.style.height = `${ed.pagePt.h * s}px`;
@@ -557,6 +579,9 @@ function objectSvg(o, i = -1) {
     return `<g${di}><rect x="${o.x}" y="${o.y}" width="${o.w}" height="${o.h}" fill="none" stroke="${o.color}" stroke-width="2.2"/>
       ${L.lines.map((ln) => `<text x="${o.x + L.pad}" y="${o.y + ln.base}" font-size="${ln.size}" ${ln.bold ? 'font-weight="bold"' : ''} fill="${o.color}" font-family="Helvetica,Arial,sans-serif">${esc(ln.text)}</text>`).join('')}</g>`;
   }
+  if (o.type === 'mark') {
+    return `<g${di} fill="${o.color}" fill-opacity="${MARK_OPACITY}" style="mix-blend-mode:multiply">${o.rects.map((r) => `<rect x="${r.x}" y="${r.y}" width="${r.w}" height="${r.h}" rx="${Math.min(2, r.h * 0.12)}"/>`).join('')}</g>`;
+  }
   if (o.type === 'ink') {
     const d = o.paths.map((st) => strokeToSvgPath(st)).join(' ');
     return `<path${di} d="${d}" fill="none" stroke="${o.color}" stroke-width="${o.width}" stroke-opacity="${o.opacity ?? 1}" stroke-linecap="round" stroke-linejoin="round"/>`;
@@ -603,14 +628,19 @@ function renderOverlay() {
     const fill = ed.tool === 'redact' ? 'rgba(0,0,0,0.55)' : 'rgba(79,123,255,0.15)';
     parts.push(`<rect x="${r.x}" y="${r.y}" width="${r.w}" height="${r.h}" fill="${fill}" stroke="#4f7bff" stroke-width="1" pointer-events="none"/>`);
   }
+  if (ed.tempMark) parts.push(objectSvg({ type: 'mark', color: ed.markColor, rects: ed.tempMark.rects }));
   if (ed.tempStroke) {
-    const white = ed.tool === 'whiteout';
-    const col = white ? '#ffffff' : ed.penColor;
-    const width = white ? ed.whiteWidth : ed.penWidth;
-    const op = !white && ed.penMode === 'marker' ? 0.45 : 1;
+    const { white, color: col, width, opacity: op } = strokeStyle();
     parts.push(`<path d="${strokeToSvgPath(ed.tempStroke)}" fill="none" stroke="${col}" stroke-width="${width}" stroke-opacity="${op}" stroke-linecap="round" stroke-linejoin="round" ${white ? 'style="filter:drop-shadow(0 0 1px rgba(0,0,0,.35))"' : ''}/>`);
   }
   svg.innerHTML = parts.join('');
+}
+
+/** Aussehen eines freien Strichs je nach Werkzeug (Stift, Marker, Abdecken). */
+function strokeStyle() {
+  if (ed.tool === 'whiteout') return { white: true, color: '#ffffff', width: ed.whiteWidth, opacity: 1 };
+  if (ed.tool === 'mark') return { white: false, color: ed.markColor, width: ed.markWidth, opacity: MARK_OPACITY };
+  return { white: false, color: ed.penColor, width: ed.penWidth, opacity: 1 };
 }
 
 /** Auswahlrahmen mit vier Eck-Anfassern und Lösch-Knopf (Bildschirmgröße konstant). */
@@ -690,6 +720,7 @@ function setTool(tool) {
   if (tool !== 'select' && tool !== 'text') clearSelection();
   syncToolButtons();
   renderPanel();
+  if (tool === 'mark') zoomForMarking();
   renderOverlay();
 }
 
@@ -773,6 +804,86 @@ function bringToFront() {
   select(objs.length - 1);
 }
 
+// ---------------------------------------------------------------- Textmarker
+
+// Zeilen je Seite (und Drehung). Digitale PDFs bringen ihren Text mit; Scans
+// werden beim ersten Markieren einmal erkannt – auf dem Server oder lokal.
+const pageTextKey = (entry = curPage()) => `${entry.src}:${entry.rotate || 0}`;
+const pageText = () => (curPage().src == null ? { state: 'ready', lines: [] } : ed.pageText.get(pageTextKey()));
+
+function markHint() {
+  if (!ed.markSnap) return 'Frei mit dem Finger oder der Maus markieren.';
+  const t = pageText();
+  if (!t || t.state === 'busy') return `${icon('spinner', { size: 14 })} Text auf dieser Seite wird erkannt …`;
+  if (!t.lines.length) return 'Auf dieser Seite wurde kein Text gefunden – hier markierst du frei.';
+  return 'Über ganze Wörter ziehen oder ein Wort antippen. Markierung antippen entfernt sie. Neben dem Text ziehen verschiebt die Seite.';
+}
+
+async function loadPageText() {
+  const entry = curPage();
+  if (!ed.markSnap || entry.src == null || ed.pageText.has(pageTextKey(entry))) return;
+  const mine = ed;
+  const key = pageTextKey(entry);
+  const rec = { state: 'busy', lines: [] };
+  mine.pageText.set(key, rec);
+  try {
+    const page = await mine.pdf.getPage(entry.src + 1);
+    const rotation = ((page.rotate || 0) + (entry.rotate || 0)) % 360;
+    const view = page.getViewport({ scale: 1, rotation });
+    let lines = linesFromPdfText((await page.getTextContent()).items, view);
+    const letters = lines.reduce((n, l) => n + l.words.reduce((m, w) => m + w.text.length, 0), 0);
+    if (letters < 12) {
+      const dpi = Math.min(250, (72 * 4000) / Math.max(view.width, view.height));
+      const vp = page.getViewport({ scale: dpi / 72, rotation });
+      const c = document.createElement('canvas');
+      c.width = Math.round(vp.width);
+      c.height = Math.round(vp.height);
+      const ctx = c.getContext('2d');
+      ctx.fillStyle = '#fff';
+      ctx.fillRect(0, 0, c.width, c.height);
+      await page.render({ canvasContext: ctx, viewport: vp }).promise;
+      const blob = await new Promise((r) => c.toBlob(r, 'image/jpeg', 0.9));
+      c.width = 1;
+      const words = await recognizePage(blob, mine.ocrLang, { dpi });
+      releaseOcrSoon();
+      const s = 72 / dpi;
+      lines = layoutLines(words.map((w) => ({ ...w, bbox: { x0: w.bbox.x0 * s, y0: w.bbox.y0 * s, x1: w.bbox.x1 * s, y1: w.bbox.y1 * s } })));
+    }
+    rec.lines = lines;
+  } catch (e) {
+    console.warn('Text der Seite nicht lesbar:', e);
+  }
+  rec.state = 'ready';
+  if (ed === mine && ed.tool === 'mark') {
+    const hint = $('#edMarkHint');
+    if (hint) hint.innerHTML = markHint();
+  }
+}
+
+/** Fangweite für Text: am Finger großzügiger als mit der Maus. */
+const markReach = (e) => (e.pointerType === 'touch' ? 16 : 7) / (ed.zoom * ed.fitScale());
+/** So weit darf der Finger (die Maus) beim Ziehen aus der Zeile rutschen. */
+const markSlack = (e) => (e.pointerType === 'touch' ? 7 : 4) / (ed.zoom * ed.fitScale());
+
+/**
+ * Am Handy ist die ganze Seite im Editor so klein, dass eine Zeile nur wenige
+ * Pixel hoch ist. Fürs Markieren deshalb gleich auf volle Breite vergrößern.
+ */
+function zoomForMarking() {
+  const stage = $('#edStage');
+  if (stage.clientWidth >= 760 || ed.zoom !== 1) return;
+  layoutPage();   // das Bedienfeld hat gerade seine Höhe geändert
+  const z = (stage.clientWidth - 12) / (ed.pagePt.w * ed.fitScale());
+  if (z < 1.15) return;
+  zoomTo(z);
+  // Oberen Seitenrand zeigen
+  ed.pan.y += stage.getBoundingClientRect().top + 8 - $('#edPage').getBoundingClientRect().top;
+  applyZoom();
+}
+
+const markAt = (pt) => curPage().objects.findIndex((o) => o.type === 'mark'
+  && o.rects.some((r) => pt.x >= r.x && pt.x <= r.x + r.w && pt.y >= r.y && pt.y <= r.y + r.h));
+
 // ---------------------------------------------------------------- Eigenschaften-Panel
 
 function swatchesHtml(name, value, colors) {
@@ -843,14 +954,21 @@ function renderPanel() {
       <div class="ed-field"><span class="ed-label">Art</span>
         <div class="seg ed-seg" id="edPenMode">
           <button data-v="pen" class="${ed.penMode === 'pen' ? 'active' : ''}">Stift</button>
-          <button data-v="marker" class="${ed.penMode === 'marker' ? 'active' : ''}">Marker</button>
           <button data-v="erase" class="${ed.penMode === 'erase' ? 'active' : ''}">Radierer</button>
         </div></div>
       ${ed.penMode === 'erase' ? '<p class="ed-hint">Über gezeichnete Striche wischen, um sie zu entfernen. Inhalt der PDF bleibt – dafür „Abdecken“ oder „Schwärzen“.</p>' : `
-      <div class="ed-field"><span class="ed-label">Farbe</span>${swatchesHtml('edPenColor', ed.penColor, INK_COLORS.concat(['#f5c400']))}</div>
+      <div class="ed-field"><span class="ed-label">Farbe</span>${swatchesHtml('edPenColor', ed.penColor, INK_COLORS)}</div>
       <div class="ed-field"><label class="ed-label" for="edPenWidthNum">Strichbreite (pt)</label>
         ${stepperHtml('edPenWidth', ed.penWidth, { step: 0.5, min: 0.1, label: 'Strichbreite' })}
         <input type="range" id="edPenWidth" min="0.5" max="40" step="0.5" value="${Math.min(40, ed.penWidth)}" aria-label="Strichbreite grob"></div>`}`);
+  } else if (ed.tool === 'mark') {
+    html = panelSection('Markieren', `
+      <div class="ed-field ed-mark-colors"><span class="ed-label">Farbe</span>${swatchesHtml('edMarkColor', ed.markColor, MARK_COLORS)}</div>
+      <label class="ed-check"><input type="checkbox" id="edMarkSnap" ${ed.markSnap ? 'checked' : ''}><span>Am Text einrasten</span></label>
+      ${ed.markSnap ? '' : `<div class="ed-field"><label class="ed-label" for="edMarkWidthNum">Strichbreite (pt)</label>
+        ${stepperHtml('edMarkWidth', ed.markWidth, { step: 1, min: 1, label: 'Strichbreite' })}
+        <input type="range" id="edMarkWidth" min="2" max="40" step="1" value="${Math.min(40, ed.markWidth)}" aria-label="Strichbreite grob"></div>`}
+      <p class="ed-hint" id="edMarkHint" aria-live="polite">${markHint()}</p>`);
   } else if (ed.tool === 'whiteout') {
     html = panelSection('Abdecken (weiß)', `
       <div class="ed-field"><label class="ed-label" for="edWhiteWidthNum">Pinselgröße (pt)</label>
@@ -1007,6 +1125,11 @@ function wirePanel(o) {
       wireSwatches(panel, 'edPenColor', (c) => { ed.penColor = c; });
       wireNumber('edPenWidth', { get: () => ed.penWidth, set: (v) => { ed.penWidth = v; }, min: 0.1, rangeMax: 40, stepFor: (v) => (v < 4 ? 0.5 : 2) });
     }
+  } else if (ed.tool === 'mark') {
+    wireSwatches(panel, 'edMarkColor', (c) => { ed.markColor = c; });
+    $('#edMarkSnap').onchange = (e) => { ed.markSnap = e.target.checked; renderPanel(); };
+    if (!ed.markSnap) wireNumber('edMarkWidth', { get: () => ed.markWidth, set: (v) => { ed.markWidth = v; }, rangeMax: 40, stepFor: () => 2 });
+    loadPageText();
   } else if (ed.tool === 'whiteout') {
     const dot = $('#edWhiteDot');
     const syncDot = () => {
@@ -1060,6 +1183,7 @@ function attachPointerHandlers() {
       pinchStart = null;
       dragging = null;
       ed.tempStroke = null;
+      ed.tempMark = null;
     }
     try { stage.setPointerCapture(e.pointerId); } catch { /* nicht kritisch */ }
     pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
@@ -1069,6 +1193,7 @@ function attachPointerHandlers() {
       pinchStart = { dist: Math.hypot(a.x - b.x, a.y - b.y), zoom: ed.zoom, pan: { ...ed.pan }, mid: { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 } };
       dragging = null;
       ed.tempStroke = null;
+      ed.tempMark = null;
       ed.tempRect = null;
       renderOverlay();
       return;
@@ -1120,7 +1245,18 @@ function attachPointerHandlers() {
     } else if (tool === 'draw' && ed.penMode === 'erase') {
       startDrag({ kind: 'erase' });
       eraseAt(pt, () => snapOnce('Radiert'));
-    } else if (tool === 'draw' || tool === 'whiteout') {
+    } else if (tool === 'mark' && ed.markSnap && pageText()?.state !== 'ready') {
+      toast('Text wird noch erkannt – einen Moment', 'info', 1800);
+    } else if (tool === 'mark' && ed.markSnap && lineAt(pageText().lines, pt, markReach(e)) >= 0) {
+      const { lines } = pageText();
+      const line = lineAt(lines, pt, markReach(e));
+      startDrag({ kind: 'mark', lines, line, start: pt, from: { x: e.clientX, y: e.clientY }, on: markAt(pt), moved: false });
+      ed.tempMark = selectText(lines, line, pt, pt);
+      renderOverlay();
+    } else if (tool === 'mark' && ed.markSnap && pageText().lines.length) {
+      // Neben dem Text: Seite verschieben statt versehentlich zu kritzeln
+      if (ed.zoom > 1) startDrag({ kind: 'pan', start: { x: e.clientX, y: e.clientY }, pan: { ...ed.pan } });
+    } else if (tool === 'draw' || tool === 'whiteout' || tool === 'mark') {
       ed.tempStroke = [pt];
       startDrag({ kind: 'draw' });
       renderOverlay();
@@ -1165,6 +1301,12 @@ function attachPointerHandlers() {
       snapOnce('Größe geändert');
       resizeObject(o, dragging, pt);
       renderOverlay();
+    } else if (dragging.kind === 'mark') {
+      // Kleines Zittern beim Antippen ist noch kein Ziehen
+      if (!dragging.moved && Math.hypot(e.clientX - dragging.from.x, e.clientY - dragging.from.y) < 6) return;
+      dragging.moved = true;
+      ed.tempMark = selectText(dragging.lines, dragging.line, dragging.start, pt, markSlack(e));
+      renderOverlay();
     } else if (dragging.kind === 'draw') {
       ed.tempStroke.push(pt);
       renderOverlay();
@@ -1199,15 +1341,26 @@ function attachPointerHandlers() {
         renderPanel();   // „Zuschnitt setzen“ freischalten
       }
     }
+    if (dragging?.kind === 'mark') {
+      const mark = ed.tempMark;
+      ed.tempMark = null;
+      if (e.type !== 'pointercancel' && mark) {
+        if (!dragging.moved && dragging.on >= 0) {
+          snapshot('Markierung entfernt');
+          curPage().objects.splice(dragging.on, 1);
+        } else {
+          snapshot('Markiert');
+          curPage().objects.push({ type: 'mark', color: ed.markColor, rects: mark.rects, text: mark.text });
+        }
+      }
+      renderOverlay();
+    }
     if (dragging?.kind === 'draw' && ed.tempStroke?.length) {
       const stroke = ed.tempStroke;
       ed.tempStroke = null;
       // Abdecken ist ein deckender Strich in Weiß – dieselbe Ink-Struktur
-      const white = ed.tool === 'whiteout';
-      const color = white ? '#ffffff' : ed.penColor;
-      const width = white ? ed.whiteWidth : ed.penWidth;
-      const opacity = white ? 1 : (ed.penMode === 'marker' ? 0.45 : 1);
-      snapshot(white ? 'Abgedeckt' : 'Gezeichnet');
+      const { white, color, width, opacity } = strokeStyle();
+      snapshot(white ? 'Abgedeckt' : ed.tool === 'mark' ? 'Markiert' : 'Gezeichnet');
       const objs = curPage().objects;
       const last = objs[objs.length - 1];
       if (last && last.type === 'ink' && last.color === color && last.width === width && (last.opacity ?? 1) === opacity) {
@@ -1284,6 +1437,15 @@ function eraseAt(pt, before) {
   let changed = false;
   for (let i = objs.length - 1; i >= 0; i--) {
     const o = objs[i];
+    if (o.type === 'mark') {
+      const rects = o.rects.filter((q) => pt.x < q.x - r || pt.x > q.x + q.w + r || pt.y < q.y - r || pt.y > q.y + q.h + r);
+      if (rects.length === o.rects.length) continue;
+      if (!changed) before?.();
+      changed = true;
+      o.rects = rects;
+      if (!rects.length) objs.splice(i, 1);
+      continue;
+    }
     if (o.type !== 'ink' || o.color === '#ffffff') continue;
     const keep = o.paths.filter((stroke) => !stroke.some((p) => Math.hypot(p.x - pt.x, p.y - pt.y) < r + o.width / 2));
     if (keep.length !== o.paths.length) {
@@ -1977,8 +2139,12 @@ function wire(root) {
     try {
       const out = await applyEdits(ed.srcBytes, ed.state);
       const done = ed.onApplied;
+      // Seiten mit Farbmarkierung (1-basiert, in der neuen Reihenfolge)
+      const marked = ed.state.pages.flatMap((p, i) => ((p.objects || []).some((o) => o.type === 'mark' || (o.type === 'ink' && (o.opacity ?? 1) < 1)) ? [i + 1] : []));
+      // Welche Seite vorher welche war (null = neu eingefügt)
+      const order = ed.state.pages.map((p) => (p.src == null ? null : p.src + 1));
       closeEditor();
-      done?.(out);
+      done?.(out, { marked, order });
     } catch (e) {
       alertDialog('Übernehmen fehlgeschlagen', String(e?.message || e));
     } finally {
@@ -2020,7 +2186,7 @@ async function requestCancel() {
   closeEditor();
 }
 
-export async function openEditor(item, onApplied) {
+export async function openEditor(item, onApplied, { ocrLang = 'deu' } = {}) {
   const srcBytes = item.editedBytes ? item.editedBytes.slice() : new Uint8Array(await item.file.arrayBuffer());
   const root = document.getElementById('editorRoot') || buildUi();
   const pdf = await pdfjsLib.getDocument({ data: srcBytes.slice() }).promise;
@@ -2038,6 +2204,12 @@ export async function openEditor(item, onApplied) {
     penColor: '#1b2a80',
     penWidth: 2,
     penMode: 'pen',
+    markColor: MARK_COLORS[0],
+    markWidth: 14,
+    markSnap: true,
+    tempMark: null,
+    pageText: new Map(),   // erkannte Zeilen je Seite
+    ocrLang,
     whiteWidth: 16,   // Abdecken: standardmäßig deutlich breiter
     selected: null,
     tempRect: null,

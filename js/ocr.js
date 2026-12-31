@@ -115,7 +115,7 @@ export function releaseOcrSoon() {
 
 /**
  * Erkennt eine Seite. `image` ist ein Blob (JPEG/PNG) oder Canvas.
- * Liefert eine flache Wortliste [{text, confidence, bbox:{x0,y0,x1,y1}}].
+ * Liefert eine flache Wortliste [{text, confidence, bbox:{x0,y0,x1,y1}, line}].
  */
 export async function recognizePage(image, langs = 'deu', { dpi = 300 } = {}) {
   langs = langs || 'deu';
@@ -138,11 +138,13 @@ export async function recognizePage(image, langs = 'deu', { dpi = 300 } = {}) {
   const p = await getPool(langs);
   const { data } = await p.scheduler.addJob('recognize', image, {}, { blocks: true, text: false });
   const words = [];
+  let lineNo = 0;
   for (const block of data.blocks || []) {
     for (const par of block.paragraphs || []) {
       for (const line of par.lines || []) {
+        lineNo++;
         for (const word of line.words || []) {
-          if ((word.confidence ?? 0) >= 25 && word.bbox) words.push(word);
+          if ((word.confidence ?? 0) >= 25 && word.bbox) words.push({ text: word.text, confidence: word.confidence, bbox: word.bbox, line: lineNo });
         }
       }
     }

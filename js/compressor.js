@@ -4,6 +4,7 @@
 import { encodeG4 } from './ccitt-g4.js';
 import { a4Layout, normalizePageA4 } from './pdfkit.js';
 import { recognizePage, warmOcr, releaseOcrSoon, ocrParallel, usesServerOcr, isMobileDevice } from './ocr.js';
+import { layoutLines, drawTextLayer } from './textlayer.js';
 
 const pdfjsLib = await import('../vendor/pdfjs/pdf.min.mjs');
 if (!pdfjsLib.GlobalWorkerOptions.workerSrc) {
@@ -445,29 +446,6 @@ function drawImageRef(page, PDFLib, ref, wPt, hPt) {
   );
 }
 
-// Unsichtbaren OCR-Textlayer über die Seite legen (durchsuchbar/kopierbar)
-function drawOcrWords(page, font, words, dpi, pageHeightPt) {
-  const s = PT_PER_INCH / dpi;
-  for (const w of words) {
-    const text = (w.text || '').trim();
-    if (!text) continue;
-    const boxH = (w.bbox.y1 - w.bbox.y0) * s;
-    if (boxH <= 0.1) continue;
-    const size = Math.max(2, Math.min(72, boxH));
-    try {
-      page.drawText(text, {
-        x: w.bbox.x0 * s,
-        y: pageHeightPt - w.bbox.y1 * s,
-        size,
-        font,
-        opacity: 0,
-      });
-    } catch {
-      // Zeichen außerhalb von WinAnsi (Standardfont) -> Wort überspringen
-    }
-  }
-}
-
 // ---------------------------------------------------------------- Rendern
 
 // Obergrenzen an Pixeln pro Seite. iOS-Safari erlaubt nur ca. 16,7 Mio.
@@ -731,7 +709,7 @@ async function rasterCompress(srcBytes, opts, onProgress, signal) {
       if (ocrIn) {
         const job = recognizePage(ocrIn.image, lang, { dpi: ocrIn.dpi })
           .then((words) => {
-            drawOcrWords(outPage, font, words, ocrIn.dpi, r.hPt);
+            drawTextLayer(outPage, font, layoutLines(words), PT_PER_INCH / ocrIn.dpi, r.hPt);
             recognized++;
             report('ocr', p);
           })

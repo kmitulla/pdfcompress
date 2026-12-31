@@ -224,13 +224,16 @@ test('Stift, Marker, Radierer', async ({ page }) => {
   await page.click('[data-tool="draw"]');
   await page.click('[data-swatches="edPenColor"] .ed-swatch[data-color="#c00000"]');
   await drag(page, await at(page, 0.2, 0.85), await at(page, 0.6, 0.85));
-  await page.click('#edPenMode button[data-v="marker"]');
+  // Marker (ohne Einrasten): freier, durchscheinender Strich in Gelb
+  await page.click('[data-tool="mark"]');
+  await page.uncheck('#edMarkSnap');
   await drag(page, await at(page, 0.2, 0.9), await at(page, 0.6, 0.9));
   let s = await st(page);
   const inks = s.objs.filter((o) => o.type === 'ink');
   expect(inks).toHaveLength(2);
   expect(inks[0]).toMatchObject({ color: '#c00000', opacity: 1 });
-  expect(inks[1].opacity).toBeCloseTo(0.45, 5);
+  expect(inks[1]).toMatchObject({ color: '#ffd60a', opacity: 0.55, width: 14 });
+  await page.click('[data-tool="draw"]');
   // Radierer entfernt den Marker-Strich
   await page.click('#edPenMode button[data-v="erase"]');
   await drag(page, await at(page, 0.4, 0.88), await at(page, 0.4, 0.92));

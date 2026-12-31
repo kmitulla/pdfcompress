@@ -5,7 +5,7 @@ import { test, expect, devices } from '@playwright/test';
 import fs from 'fs';
 import path from 'path';
 import { PDFDocument, StandardFonts, rgb } from 'pdf-lib';
-import { ready, addTestPdf, photoJpeg, assertNoRawMarkup } from './helpers.js';
+import { ready, addTestPdf, photoJpeg, assertNoRawMarkup, openedUrl } from './helpers.js';
 
 test.describe.configure({ mode: 'serial' });
 
@@ -42,7 +42,7 @@ test('Oberfläche lädt fehlerfrei: Icons statt Emojis, kein rohes Markup', asyn
   expect(errors).toEqual([]);
 });
 
-test('PDF hinzufügen, komprimieren, herunterladen, im Browser öffnen, teilen', async ({ page, context }) => {
+test('PDF hinzufügen, komprimieren, herunterladen, im Browser öffnen, teilen', async ({ page }) => {
   await page.addInitScript(() => {
     window.__shared = null;
     navigator.canShare = () => true;
@@ -67,10 +67,9 @@ test('PDF hinzufügen, komprimieren, herunterladen, im Browser öffnen, teilen',
   const head = fs.readFileSync(await dl.path()).subarray(0, 5).toString();
   expect(head).toBe('%PDF-');
 
-  // Im Browser öffnen: neuer Tab mit dem PDF
-  const [popup] = await Promise.all([context.waitForEvent('page'), page.click('#inspector .result-card [data-act="open"]')]);
-  expect(popup.url()).toMatch(/^blob:/);
-  await popup.close();
+  // Ansehen: neuer Tab mit dem PDF unter einer echten Adresse (samt Dateiname)
+  await page.waitForFunction(() => { const d = window.__pdfpresser.state.docs[0]; return d.synced && d.srvResultSig === d.resultSig; });
+  expect(decodeURIComponent(await openedUrl(page, '#inspector .result-card [data-act="open"]'))).toMatch(/\/api\/docs\/[\w-]+\/result\/Rechnung Oktober\.pdf\?v=/);
 
   // Teilen über den System-Dialog
   await page.click('#inspector .result-card [data-act="share"]');
@@ -406,4 +405,48 @@ test('„Sofort komprimieren“: nachträglich A4 umschalten rechnet automatisch
     return d.status === 'done' && window.__pdfpresser.hasFresh(d);
   }), { timeout: 60000 }).toBe(true);
   expect(await size()).toEqual([595, 842]);
+});
+
+test('Abgleich: Änderung während des Hochladens und nach vorzeitigem Schließen geht nicht verloren', async ({ page }) => {
+  test.setTimeout(60000);
+  await ready(page);
+  const remote = async () => (await (await page.request.get('/api/docs')).json()).docs[0];
+  // Angaben hängen beim Hochladen – währenddessen wird umbenannt
+  let release;
+  const gate = new Promise((r) => { release = r; });
+  let held = 0;
+  await page.route(/\/api\/docs\/[\w-]+$/, async (route) => {
+    if (route.request().method() === 'PUT' && !held++) await gate;
+    await route.continue();
+  });
+  await addTestPdf(page, { name: 'Alt.pdf', pages: 1 });
+  await expect.poll(() => held).toBe(1);
+  await page.evaluate(() => { const p = window.__pdfpresser; p.state.docs[0].name = 'Neu'; return p.saveDocsNow(); });
+  release();
+  await expect.poll(async () => (await remote())?.name).toBe('Neu');
+  // Offline geändert, App geschlossen → nach dem nächsten Start kommt es an
+  await page.waitForFunction(() => !window.__pdfpresser.state.docs[0].dirty);
+  await page.route('**/api/docs/**', (r) => r.abort());
+  await page.evaluate(() => { const p = window.__pdfpresser; p.state.docs[0].name = 'Unterwegs'; return p.saveDocsNow(); });
+  expect((await remote()).name).toBe('Neu');
+  await page.unrouteAll({ behavior: 'ignoreErrors' });
+  await page.reload();
+  await expect.poll(async () => (await remote()).name).toBe('Unterwegs');
+});
+
+test('Abgleich: Speichern während der Berechnung blockiert spätere Uploads nicht', async ({ page }) => {
+  test.setTimeout(60000);
+  await ready(page);
+  await addTestPdf(page, { name: 'Rechnen.pdf', pages: 1 });
+  await page.waitForFunction(() => window.__pdfpresser.state.docs[0].synced && !window.__pdfpresser.state.docs[0].dirty);
+  await page.evaluate(async () => {
+    const p = window.__pdfpresser;
+    const d = p.state.docs[0];
+    d.status = 'working';        // Durchlauf ohne etwas zu tun
+    d.name = 'Fertig gerechnet';
+    await p.saveDocsNow();
+    d.status = 'idle';
+    await p.pushDocs();
+  });
+  await expect.poll(async () => (await (await page.request.get('/api/docs')).json()).docs[0].name, { timeout: 5000 }).toBe('Fertig gerechnet');
 });
